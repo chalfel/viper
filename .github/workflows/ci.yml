@@ -28,6 +28,6 @@ jobs:
       - uses: actions/checkout@v4
       # MODULE.bazel looks for Rattle beside this checkout.
       - run: ln -s /opt/rattle-src ../rattle-src
-      - run: bazel test //:viper_test //examples/smoke
+      - run: bazel test //:viper_test //examples/smoke //examples/bench
       - name: The checks against a node, with the executable that Rattle built
         run: VIPER_RPC=http://$(getent hosts anvil | cut -d' ' -f1):8545 bazel-bin/examples/smoke/smoke

@@ -4,6 +4,7 @@
 //! The arithmetic takes time that depends on the secret, so this isn't for a
 //! signer that an attacker can time.
 
+use crate::generator_table::TABLE;
 use crate::keccak::keccak256;
 use crate::sha256::hmac;
 use crate::u256::U256;
@@ -29,12 +30,13 @@ const ORDER: Modulus = Modulus {
 const HALF_ORDER: U256 = U256([0xDFE92F46681B20A0, 0x5D576E7357A4501D, 0xFFFFFFFFFFFFFFFF, 0x7FFFFFFFFFFFFFFF]);
 /// `(p + 1) / 4`, the exponent that takes a square root in the field.
 const ROOT_EXPONENT: U256 = U256([0xFFFFFFFFBFFFFF0C, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0x3FFFFFFFFFFFFFFF]);
-const GENERATOR_X: U256 = U256([0x59F2815B16F81798, 0x029BFCDB2DCE28D9, 0x55A06295CE870B07, 0x79BE667EF9DCBBAC]);
-const GENERATOR_Y: U256 = U256([0x9C47D08FFB10D4B8, 0xFD17B448A6855419, 0x5DA4FBFC0E1108A8, 0x483ADA7726A3C465]);
 
 /// Brings a 512-bit number below the modulus, folding the high half onto the
 /// low one: 2^256 is the complement, modulo it.
 fn reduce(wide: &[u64; 8], modulus: &Modulus) -> U256 {
+    if modulus.complement[1] == 0 && modulus.complement[2] == 0 {
+        return reduce_short(wide, modulus);
+    }
     let mut low = [wide[0], wide[1], wide[2], wide[3]];
     let mut high = [wide[4], wide[5], wide[6], wide[7]];
     while high[0] != 0 || high[1] != 0 || high[2] != 0 || high[3] != 0 {
@@ -75,15 +77,48 @@ fn reduce(wide: &[u64; 8], modulus: &Modulus) -> U256 {
     out
 }
 
+/// The same, for a complement of one limb that is below 2^62, as the field's is: two folds do.
+fn reduce_short(wide: &[u64; 8], modulus: &Modulus) -> U256 {
+    let complement = modulus.complement[0] as u128;
+    let mut low = [0u64; 4];
+    let mut carry = 0u128;
+    let mut i = 0;
+    while i < 4 {
+        let value = wide[i] as u128 + wide[i + 4] as u128 * complement + carry;
+        low[i] = value as u64;
+        carry = value >> 64;
+        i += 1;
+    }
+    // What is left above 2^256 is below 2^63, so its fold fits a limb and a bit.
+    let mut value = low[0] as u128 + carry * complement;
+    low[0] = value as u64;
+    let mut i = 1;
+    while i < 4 {
+        value = low[i] as u128 + (value >> 64);
+        low[i] = value as u64;
+        i += 1;
+    }
+    let mut out = U256(low);
+    if value >> 64 != 0 {
+        // It wrapped once more, to a small number: the complement goes on top.
+        out = out.overflowing_add(&U256([modulus.complement[0], 0, 0, 0])).0;
+    }
+    if !out.is_less_than(&modulus.value) {
+        out = out.overflowing_sub(&modulus.value).0;
+    }
+    out
+}
+
 /// Each of these takes numbers below the modulus, and gives one.
 fn mul(a: &U256, b: &U256, modulus: &Modulus) -> U256 {
     reduce(&a.widening_mul(b), modulus)
 }
 
 fn add(a: &U256, b: &U256, modulus: &Modulus) -> U256 {
+    // The sum is below twice the modulus, so taking it away once is enough,
+    // and where the sum wrapped, the difference wraps back.
     let (sum, wrapped) = a.overflowing_add(b);
-    let wide = [sum.0[0], sum.0[1], sum.0[2], sum.0[3], wrapped as u64, 0, 0, 0];
-    reduce(&wide, modulus)
+    if wrapped || !sum.is_less_than(&modulus.value) { sum.overflowing_sub(&modulus.value).0 } else { sum }
 }
 
 fn sub(a: &U256, b: &U256, modulus: &Modulus) -> U256 {
@@ -91,14 +126,25 @@ fn sub(a: &U256, b: &U256, modulus: &Modulus) -> U256 {
     if wrapped { difference.overflowing_add(&modulus.value).0 } else { difference }
 }
 
+/// Four bits of the exponent at a time.
 fn pow(base: &U256, exponent: &U256, modulus: &Modulus) -> U256 {
+    let mut powers = [U256::ONE; 16];
+    let mut i = 1;
+    while i < 16 {
+        powers[i] = mul(&powers[i - 1], base, modulus);
+        i += 1;
+    }
     let mut out = U256::ONE;
-    let mut i = 256;
-    while i > 0 {
-        i -= 1;
+    let mut window = 64;
+    while window > 0 {
+        window -= 1;
         out = mul(&out, &out, modulus);
-        if exponent.bit(i) {
-            out = mul(&out, base, modulus);
+        out = mul(&out, &out, modulus);
+        out = mul(&out, &out, modulus);
+        out = mul(&out, &out, modulus);
+        let digit = (exponent.0[window / 16] >> (window % 16 * 4) & 15) as usize;
+        if digit != 0 {
+            out = mul(&out, &powers[digit], modulus);
         }
     }
     out
@@ -120,7 +166,6 @@ struct Point {
 }
 
 const INFINITY: Point = Point { x: U256::ONE, y: U256::ONE, z: U256::ZERO };
-const GENERATOR: Point = Point { x: GENERATOR_X, y: GENERATOR_Y, z: U256::ONE };
 
 fn double(point: &Point) -> Point {
     if point.z.is_zero() || point.y.is_zero() {
@@ -175,14 +220,66 @@ fn sum(first: &Point, second: &Point) -> Point {
     Point { x, y, z }
 }
 
-fn times(point: &Point, scalar: &U256) -> Point {
+/// Adds a point given by its affine coordinates, which isn't the point at infinity.
+fn sum_affine(first: &Point, x2: &U256, y2: &U256) -> Point {
+    if first.z.is_zero() {
+        return Point { x: *x2, y: *y2, z: U256::ONE };
+    }
+    let f = &FIELD;
+    let z1z1 = mul(&first.z, &first.z, f);
+    let u2 = mul(x2, &z1z1, f);
+    let s2 = mul(&mul(y2, &first.z, f), &z1z1, f);
+    if u2 == first.x {
+        return if s2 == first.y { double(first) } else { INFINITY };
+    }
+    let h = sub(&u2, &first.x, f);
+    let hh = mul(&h, &h, f);
+    let mut i = add(&hh, &hh, f);
+    i = add(&i, &i, f);
+    let j = mul(&h, &i, f);
+    let difference = sub(&s2, &first.y, f);
+    let r = add(&difference, &difference, f);
+    let v = mul(&first.x, &i, f);
+    let x = sub(&sub(&mul(&r, &r, f), &j, f), &add(&v, &v, f), f);
+    let y1j = mul(&first.y, &j, f);
+    let y = sub(&mul(&r, &sub(&v, &x, f), f), &add(&y1j, &y1j, f), f);
+    let z_plus_h = add(&first.z, &h, f);
+    let z = sub(&sub(&mul(&z_plus_h, &z_plus_h, f), &z1z1, f), &hh, f);
+    Point { x, y, z }
+}
+
+/// The generator times a scalar, from the table of its multiples.
+fn times_generator(scalar: &U256) -> Point {
     let mut out = INFINITY;
-    let mut i = 256;
-    while i > 0 {
-        i -= 1;
-        out = double(&out);
-        if scalar.bit(i) {
-            out = sum(&out, point);
+    let mut window = 0;
+    while window < 64 {
+        let digit = (scalar.0[window / 16] >> (window % 16 * 4) & 15) as usize;
+        if digit != 0 {
+            let entry = &TABLE[window * 15 + digit - 1];
+            out = sum_affine(&out, &U256([entry[0], entry[1], entry[2], entry[3]]), &U256([entry[4], entry[5], entry[6], entry[7]]));
+        }
+        window += 1;
+    }
+    out
+}
+
+/// Any point times a scalar, four bits at a time.
+fn times(point: &Point, scalar: &U256) -> Point {
+    let mut multiples = [INFINITY; 16];
+    multiples[1] = *point;
+    let mut i = 2;
+    while i < 16 {
+        multiples[i] = if i % 2 == 0 { double(&multiples[i / 2]) } else { sum(&multiples[i - 1], point) };
+        i += 1;
+    }
+    let mut out = INFINITY;
+    let mut window = 64;
+    while window > 0 {
+        window -= 1;
+        out = double(&double(&double(&double(&out))));
+        let digit = (scalar.0[window / 16] >> (window % 16 * 4) & 15) as usize;
+        if digit != 0 {
+            out = sum(&out, &multiples[digit]);
         }
     }
     out
@@ -256,7 +353,7 @@ impl Signature {
 /// The public key of a secret one: `x` then `y`, 64 bytes. `None` if the
 /// secret isn't a valid key.
 pub fn public_key(key: &[u8; 32]) -> Option<[u8; 64]> {
-    let (x, y) = affine(&times(&GENERATOR, &secret(key)?))?;
+    let (x, y) = affine(&times_generator(&secret(key)?))?;
     Some(join(&x, &y))
 }
 
@@ -328,7 +425,7 @@ fn sign_with(nonce: &U256, z: &U256, d: &U256) -> Option<Signature> {
     if nonce.is_zero() || !nonce.is_less_than(&ORDER.value) {
         return None;
     }
-    let (x, y) = affine(&times(&GENERATOR, nonce))?;
+    let (x, y) = affine(&times_generator(nonce))?;
     // The x of the point is below the order, but for about one nonce in 2^128.
     if !x.is_less_than(&ORDER.value) {
         return None;
@@ -374,7 +471,7 @@ pub fn recover(hash: &[u8; 32], signature: &Signature) -> Option<[u8; 64]> {
     let inverse = invert(&r, n);
     let u1 = sub(&U256::ZERO, &mul(&scalar(hash), &inverse, n), n);
     let u2 = mul(&s, &inverse, n);
-    let (x, y) = affine(&sum(&times(&GENERATOR, &u1), &times(&point, &u2)))?;
+    let (x, y) = affine(&sum(&times_generator(&u1), &times(&point, &u2)))?;
     Some(join(&x, &y))
 }
 

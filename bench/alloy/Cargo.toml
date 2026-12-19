@@ -1,0 +1,13 @@
+[package]
+name = "bench-alloy"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+alloy = { version = "1", features = ["full", "signer-local", "sol-types", "rlp", "consensus", "network", "provider-http"] }
+tokio = { version = "1", features = ["rt", "macros"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

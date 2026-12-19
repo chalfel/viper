@@ -93,11 +93,37 @@ the failures, a revert reason among them.
 CI runs both, and the second with the executable that Rattle built. The proofs job uses the
 [rattlec](https://github.com/chalfel/rattlec) image.
 
+## How fast it is
+
+Operations per second on one core of an i7-14700F, Linux, each library doing the same work
+(`examples/bench` here, `bench/` for the others). viper's column is the executable that Rattle
+built, with its proofs checked.
+
+| | viper | alloy 1.8 (Rust) | go-ethereum 1.16 | viem 2.58 (Node 26) | ethers 6.18 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Sign an EIP-1559 transaction | 35,100 | 26,500 | **63,000** | 6,500 | 5,100 |
+| Recover a signer | 16,500 | 10,400 | **47,200** | 1,300 | 1,200 |
+| keccak256, 32 bytes | 3.45 M | **5.55 M** | 4.36 M | 0.22 M | 0.20 M |
+| keccak256, 1 KiB | 366 k | **727 k** | 616 k | 29 k | 28 k |
+| Encode `transfer(address,uint256)` | 3.07 M | **116 M** | 3.80 M | 1.69 M | 37 k |
+| Decode `(uint256[10], string)` | 6.60 M | **30.4 M** | 1.27 M | 386 k | 19 k |
+| `eth_blockNumber` against anvil, one connection | **63,200** | 56,700 | 38,200 | 11,700 | 900 |
+
+Read it with these in mind:
+
+- go-ethereum signs with libsecp256k1, which is C and assembly, and constant time. viper's signing
+  is neither: it is plain Rattle, and [not constant time](#what-isnt-there-yet). alloy's is k256, pure Rust and constant time.
+- alloy encodes a call from types known when it compiles; viper and the rest read a signature
+  string on every call.
+- The last row measures the client and anvil together, on loopback: it shows what a client adds,
+  not what a network costs. ethers' provider is set to send each request alone.
+- One run each, about a second per row. Run `examples/bench` and `bench/run.sh` to get your own.
+
 ## What isn't there yet
 
 - **No TLS, and no names.** A node is `http://` and an IPv4 address or `localhost`. That means a
   local node, or a proxy in front of a hosted one. TLS and DNS belong in coil, and are tracked there.
-- **The signing isn't constant time.** Its timing depends on the key, so don't sign where an
+- **The signing isn't constant time.** It uses a table of the generator's multiples and windows of four bits. Its timing depends on the key, so don't sign where an
   attacker can measure it. The proofs are of memory safety: they say nothing about timing, and
   nothing about the mathematics being right, which the tests against `cast` and anvil cover.
 - **Transactions:** no access lists, no blobs (EIP-4844), no EIP-7702.

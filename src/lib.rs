@@ -5,6 +5,7 @@ pub mod abi;
 pub mod address;
 mod contract;
 mod error;
+mod generator_table;
 pub mod hex;
 pub mod http;
 pub mod json;
