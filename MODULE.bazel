@@ -1,0 +1,17 @@
+"""viper: an EVM framework for Rattle."""
+
+module(name = "viper")
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    # A checkout of https://github.com/anthropics/rattle, with its compiler built.
+    path = "../rattle-src/rattle",
+)
+
+bazel_dep(name = "coil")
+git_override(
+    module_name = "coil",
+    remote = "https://github.com/chalfel/coil.git",
+    commit = "628cade49e6e9d0f5f0521b86b20ce87468b328b",
+)
