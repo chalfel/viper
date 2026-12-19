@@ -106,7 +106,7 @@ built, with its proofs checked.
 | keccak256, 32 bytes | 3.45 M | **5.55 M** | 4.36 M | 0.22 M | 0.20 M |
 | keccak256, 1 KiB | 366 k | **727 k** | 616 k | 29 k | 28 k |
 | Encode `transfer(address,uint256)` | 3.07 M | **116 M** | 3.80 M | 1.69 M | 37 k |
-| Decode `(uint256[10], string)` | 6.60 M | **30.4 M** | 1.27 M | 386 k | 19 k |
+| Decode `(uint256[], string)`, ten numbers | 6.60 M | **30.4 M** | 1.27 M | 386 k | 19 k |
 | `eth_blockNumber` against anvil, one connection | **63,200** | 56,700 | 38,200 | 11,700 | 900 |
 
 Read it with these in mind:
